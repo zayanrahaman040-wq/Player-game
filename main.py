@@ -1,78 +1,121 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 import aiohttp
 import os
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-PLACE_ID = 7711635737
+PLACE_ID = 7711635737  # Emergency Hamburg V3
 UNIVERSE_ID = 2992873140
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Chi ha fatto JOIN con quel codice
-join_list = {}  # codice -> set di utenti discord
+# Chi è collegato: discord_id -> {roblox_id, roblox_name}
+linked = {}
+# Messaggio LIVE
+live_message = None
+live_channel = None
+live_proprietario = ""
+live_codice = ""
 
-class JoinView(discord.ui.View):
-    def __init__(self, proprietario, codice):
-        super().__init__(timeout=None)
-        self.proprietario = proprietario
-        self.codice = codice
-        # Bottone JOIN - apre Roblox
-        join_btn = discord.ui.Button(label="🎮 JOIN - ENTRA NEL PRIVATO", style=discord.ButtonStyle.url, url=f"https://www.roblox.com/share?v=v2&code={codice}")
-        self.add_item(join_btn)
+async def get_roblox_id(username):
+    async with aiohttp.ClientSession() as session:
+        async with session.post("https://users.roblox.com/v1/usernames/users",
+            json={"usernames": [username], "excludeBannedUsers": True}) as r:
+            data = await r.json()
+            if data.get("data"):
+                return data["data"][0]["id"], data["data"][0]["name"]
+    return None, None
 
-    @discord.ui.button(label="👥 VEDI MEMBRI", style=discord.ButtonStyle.green)
-    async def vedi(self, interaction: discord.Interaction, button: discord.ui.Button):
-        membri = join_list.get(self.codice, set())
-        # Totale EH V3 in tempo reale
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"https://games.roblox.com/v1/games?universeIds={UNIVERSE_ID}") as r:
-                data = await r.json()
-                total = data["data"][0]["playing"] if data.get("data") else 0
-        
-        embed = discord.Embed(title="🚨 MEMBRI NEL SERVER PRIVATO", color=0x00FF00)
-        embed.add_field(name="👑 Proprietario", value=self.proprietario, inline=False)
-        embed.add_field(name="🔑 Codice 8 caratteri", value=f"`{self.codice}`", inline=False)
-        embed.add_field(name="👥 MEMBRI DENTRO ORA", value=f"**{len(membri)}** hanno fatto JOIN", inline=False)
-        if membri:
-            lista = "\n".join([f"• {m}" for m in list(membri)[:20]])
-            embed.add_field(name="Chi c'è dentro:", value=lista, inline=False)
-        else:
-            embed.add_field(name="Chi c'è dentro:", value="Nessuno ha ancora premuto JOIN", inline=False)
-        embed.add_field(name="🌍 Totale Emergency Hamburg V3", value=f"{total} online", inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="✅ SONO DENTRO!", style=discord.ButtonStyle.blurple)
-    async def sono_dentro(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.codice not in join_list:
-            join_list[self.codice] = set()
-        join_list[self.codice].add(interaction.user.display_name)
-        await interaction.response.send_message(f"✅ {interaction.user.display_name} sei dentro al privato `{self.codice}`!\nOra tutti vedono che ci sei con VEDI MEMBRI!", ephemeral=True)
+async def check_presenze():
+    # Controlla dove stanno giocando tutti i collegati
+    if not linked:
+        return [], 0
+    ids = [v["roblox_id"] for v in linked.values()]
+    async with aiohttp.ClientSession() as session:
+        async with session.post("https://presence.roblox.com/v1/presence/users",
+            json={"userIds": ids}) as r:
+            data = await r.json()
+            dentro = []
+            for p in data.get("userPresences", []):
+                # 2 = InGame
+                if p.get("userPresenceType") == 2 and p.get("placeId") == PLACE_ID:
+                    # Trova nome
+                    for v in linked.values():
+                        if v["roblox_id"] == p["userId"]:
+                            dentro.append(v["roblox_name"])
+                            break
+            return dentro, len(dentro)
 
 @bot.event
 async def on_ready():
-    print(f"Bot online: {bot.user}")
+    print(f"Bot LIVE: {bot.user}")
     try:
         await bot.tree.sync()
     except Exception as e:
         print(e)
+    live_loop.start()
 
-@bot.tree.command(name="cerca", description="Cerca privato: nome proprietario + codice 8 caratteri")
-async def cerca(interaction: discord.Interaction, proprietario: str, codice: str):
-    # Controlla che sia 8 caratteri
-    codice = codice.strip().lower()
-    if len(codice) != 8:
-        await interaction.response.send_message(f"⚠️ Il codice deve essere di **8 caratteri**!\nTu hai messo `{codice}` = {len(codice)} caratteri.\nEsempio giusto: `s78hbp19`", ephemeral=True)
+@tasks.loop(seconds=30)
+async def live_loop():
+    global live_message
+    if not live_message or not live_channel:
         return
+    try:
+        dentro, count = await check_presenze()
+        embed = discord.Embed(title="🚨 LIVE - SERVER PRIVATO EMERGENCY HAMBURG V3", color=0x00FF00 if count > 0 else 0xFF0000)
+        embed.add_field(name="👑 Proprietario", value=live_proprietario or "?", inline=False)
+        embed.add_field(name="🔑 Codice", value=f"`{live_codice}`" if live_codice else "?", inline=False)
+        embed.add_field(name="👥 MEMBRI DENTRO ORA", value=f"# **{count}**", inline=False)
+        if dentro:
+            embed.add_field(name="Chi c'è dentro:", value="\n".join([f"🟢 {n}" for n in dentro]), inline=False)
+        else:
+            embed.add_field(name="Chi c'è dentro:", value="🔴 Nessuno dentro - server vuoto", inline=False)
+        embed.set_footer(text="🔴 LIVE - Si aggiorna da solo ogni 30 secondi | Fai /link per essere contato!")
+        await live_message.edit(embed=embed)
+        # Anche status bot
+        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name=f"🚨 Privato V3: {count} dentro"))
+        print(f"LIVE update: {count} dentro: {dentro}")
+    except Exception as e:
+        print("Errore live:", e)
 
-    embed = discord.Embed(title="✅ SERVER PRIVATO TROVATO!", color=0x0099FF)
+@bot.tree.command(name="link", description="Collega il tuo Roblox per essere contato in LIVE - fallo 1 volta!")
+async def link(interaction: discord.Interaction, nome_roblox: str):
+    await interaction.response.defer(ephemeral=True)
+    rid, rname = await get_roblox_id(nome_roblox)
+    if not rid:
+        await interaction.followup.send(f"❌ Non trovo `{nome_roblox}` su Roblox!", ephemeral=True)
+        return
+    linked[interaction.user.id] = {"roblox_id": rid, "roblox_name": rname}
+    await interaction.followup.send(f"✅ Collegato! **{interaction.user.display_name}** = Roblox **{rname}**\nOra quando entri in Emergency Hamburg V3, il bot ti conta da solo in LIVE!", ephemeral=True)
+
+@bot.tree.command(name="live", description="Avvia il LIVE automatico del privato - chi entra, numero sale da solo!")
+async def live(interaction: discord.Interaction, proprietario: str, codice: str):
+    global live_message, live_channel, live_proprietario, live_codice
+    await interaction.response.defer()
+    live_proprietario = proprietario
+    live_codice = codice.strip().lower()
+    live_channel = interaction.channel
+    
+    embed = discord.Embed(title="🚨 LIVE - SERVER PRIVATO EMERGENCY HAMBURG V3", color=0xFF0000)
     embed.add_field(name="👑 Proprietario", value=proprietario, inline=False)
-    embed.add_field(name="🔑 Codice 8 caratteri", value=f"`{codice}`", inline=False)
-    embed.add_field(name="📱 Come entrare in gioco", value="1. Apri Emergency Hamburg V3\n2. Telefono in gioco\n3. Server Privati\n4. Metti codice `"+codice+"`\n5. Fai JOIN", inline=False)
-    embed.add_field(name="👇 ORA:", value="1. Premi **JOIN** per entrare\n2. Premi **SONO DENTRO!** quando sei dentro\n3. Premi **VEDI MEMBRI** per vedere chi c'è!", inline=False)
+    embed.add_field(name="🔑 Codice", value=f"`{live_codice}`", inline=False)
+    embed.add_field(name="👥 MEMBRI DENTRO ORA", value="# **0**", inline=False)
+    embed.add_field(name="Chi c'è dentro:", value="🔴 Nessuno dentro", inline=False)
+    embed.set_footer(text="🔴 LIVE - Si aggiorna da solo ogni 30 secondi")
+    
+    msg = await interaction.followup.send(embed=embed)
+    live_message = msg
+    await interaction.followup.send(f"🔴 **LIVE AVVIATO!**\n\nTutti devono fare `/link <nome Roblox>` 1 volta.\nPoi quando entrano nel privato, il numero sale da solo:\n`0 -> 1 -> 2 -> 3` AUTOMATICO!")
 
-    view = JoinView(proprietario, codice)
-    await interaction.response.send_message(embed=embed, view=view)
+@bot.tree.command(name="online", description="Quanti sono dentro ora?")
+async def online(interaction: discord.Interaction):
+    await interaction.response.defer()
+    dentro, count = await check_presenze()
+    embed = discord.Embed(title="🚨 MEMBRI ORA", color=0x00FF00)
+    embed.add_field(name="👥 DENTRO ORA", value=f"**{count}**", inline=False)
+    if dentro:
+        embed.add_field(name="Chi:", value="\n".join(dentro), inline=False)
+    await interaction.followup.send(embed=embed)
 
 bot.run(TOKEN)
